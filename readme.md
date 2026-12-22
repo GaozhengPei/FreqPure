@@ -1,30 +1,39 @@
+## Pretrained weights
 
+Use the diffusion weights from [DiffPure](https://github.com/NVlabs/DiffPure). Place `checkpoint_8.pth` for CIFAR-10 and `256x256_diffusion_uncond.pt` for ImageNet in `./pretrained/guided_diffusion/`.
 
-## Pretrained Weight
+Select the CIFAR-10 classifier with `--classifier`.
 
-The weights include both the diffusion model’s weights and the classifier’s weights. We use the same weights as [https://github.com/NVlabs/DiffPure](DiffPure). \
-Place the diffusion model weights for CIFAR10, named ```checkpoint_8.pth```, and for ImageNet, named  ```256x256_diffusion_uncond.pt```, in the path ```./pretrained/guided_diffusion/```. \
-The classifier weights for WideResNet28-10 (CIFAR10) will be automatically downloaded into ```./models/cifar10/L2/Standard.pt```. For the classifier weights of WideResNet70-16 (CIFAR10), you need to download them manually to  ```./pretrained/``` and load them according to the instructions in [https://github.com/NVlabs/DiffPure](DiffPure).
+- `wrn-28-10` (default) downloads the RobustBench Standard weights automatically to `./models/cifar10/L2/Standard.pt`.
+- `wrn-70-16` requires a manual download. Follow the [DiffPure](https://github.com/NVlabs/DiffPure) instructions and save the checkpoint to `./models/cifar10/Linf/weights-best.pt` or specify its path with `--wrn70_ckpt`.
 
-## DataSet
+## Datasets
 
-All datasets should be placed in the path ```./datasets/{}```. CIFAR10 and SVHN will be automatically downloaded by torchvision. For ImageNet, you need to download it manually. Unlike DiffPure, we do not use LMDB.
+Torchvision automatically downloads CIFAR-10 and SVHN to `./dataset/{}`, where `{}` is the dataset name. Download ImageNet manually and set `imagenet_path` in `path.py` to its parent directory (so that `<imagenet_path>/imagenet` contains the torchvision ImageNet files). The evaluation uses torchvision's ImageNet loader without LMDB.
 
+## Running experiments
 
-## Running Experiments
+Install the dependencies from the repository root.
 
-First, install the required environment:
 ```bash
 pip install -r requirements.txt
 ```
 
+Each script launches four processes on GPUs 0–3. Run the command for the evaluation you want.
 
-### Example Evaluation
+| Command | Dataset | Attack | Default epsilon |
+| --- | --- | --- | --- |
+| `sh scripts/cifar10.sh` | CIFAR-10 | PGD L∞ | 8/255 |
+| `sh scripts/cifar10_l2.sh` | CIFAR-10 | PGD L2 | 0.5 |
+| `sh scripts/bpda.sh` | CIFAR-10 | BPDA L∞ | 8/255 |
+| `sh scripts/imagenet.sh` | ImageNet | PGD L∞ | 4/255 |
 
-Below is an example of how to run an experiment on CIFAR10
-```bash
-sh ./scripts/cifar10.sh
-```
+To customize an evaluation, edit the flags passed to `ddp_test.py` in the script.
+
+- `--psp_mode project` (default) limits the shortest angular difference between low-frequency phases and the reference to `--delta` radians. `--psp_mode replace` copies the reference phases at those frequencies.
+- `--attack_method` accepts `pgd` (default), `bpda`, or `aa` (AutoAttack) for L∞. CIFAR-10 and ImageNet also support `pgd_l2` and `aa_l2` for L2.
+- `--eps` overrides the perturbation budget. L∞ defaults to 8/255 for CIFAR-10 and SVHN and 4/255 for ImageNet. L2 defaults to 0.5 for CIFAR-10 and 3.0 for ImageNet.
 
 ### Visualization
-After evaluation, the original images will be stored in ```./original```, the adversarial images will be stored in ```./adv``` and the purified images will be stored in ```./pure_images```.
+
+Evaluation saves original images in `./original`, adversarial images in `./adv`, and purified images in `./pure_images`. Filenames include the distributed rank.
