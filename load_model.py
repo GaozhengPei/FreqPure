@@ -28,11 +28,14 @@ def load_models(args, model_src, device):
         restore_checkpoint(model_src, state, device)
         ema.copy_to(diffusion.parameters())
         diffusion.eval().to(device)
-        # # Underlying classifier
-        # clf = load_clf(model_name='Standard',
-        #                dataset='cifar10',threat_model='L2').to(device).eval()
-        # clf = None
-        clf = load_wideresnet_70_16().to(device).eval()
+        classifier = getattr(args, 'classifier', 'wrn-28-10')
+        if classifier == 'wrn-28-10':
+            clf = load_clf(model_name='Standard', dataset='cifar10', threat_model='L2').to(device).eval()
+        elif classifier == 'wrn-70-16':
+            ckpt = getattr(args, 'wrn70_ckpt', './models/cifar10/Linf/weights-best.pt')
+            clf = load_wideresnet_70_16(ckpt).to(device).eval()
+        else:
+            raise ValueError(f'Unknown CIFAR-10 classifier: {classifier}')
     elif args.dataset == 'imagenet':
         with open('./diffusion_configs/imagenet.yml', 'r') as f:
             config = yaml.load(f, Loader=yaml.Loader)

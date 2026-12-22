@@ -62,13 +62,12 @@ def update_state_dict(state_dict, idx_start=9):
 
     return new_state_dict
 
-def load_wideresnet_70_16():
+def load_wideresnet_70_16(model_path='./models/cifar10/Linf/weights-best.pt'):
     print('using cifar10 wideresnet-70-16 (dm_wrn-70-16)...')
     from robustbench.model_zoo.architectures.dm_wide_resnet import DMWideResNet, Swish
 
     model = DMWideResNet(num_classes=10, depth=70, width=16, activation_fn=Swish)  # pixel in [0, 1]
 
-    model_path = './models/cifar10/Linf/weights-best.pt'
     print(f"=> loading wideresnet-70-16 checkpoint '{model_path}'")
     model.load_state_dict(update_state_dict(torch.load(model_path)['model_state_dict']))
     model.eval()

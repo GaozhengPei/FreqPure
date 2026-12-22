@@ -14,7 +14,8 @@ def get_beta_schedule(beta_start, beta_end, num_diffusion_timesteps):
 
 
 class PurificationForward(torch.nn.Module):
-    def __init__(self, clf, diffusion, max_timestep, attack_steps, sampling_method, is_imagenet, device,amplitude_cut_range,phase_cut_range,delta,forward_noise_steps):
+    def __init__(self, clf, diffusion, max_timestep, attack_steps, sampling_method, is_imagenet,
+                 device, amplitude_cut_range, phase_cut_range, delta, forward_noise_steps, psp_mode='project'):
         super().__init__()
         self.clf = clf
         self.diffusion = diffusion
@@ -25,7 +26,9 @@ class PurificationForward(torch.nn.Module):
         self.sampling_method = sampling_method
         self.amplitude_cut_range = amplitude_cut_range
         self.phase_cut_range = phase_cut_range
-        self.delta=delta
+        self.delta = delta
+        assert psp_mode in ('project', 'replace')
+        self.psp_mode = psp_mode
         assert sampling_method in ['ddim', 'ddpm']
         if self.sampling_method == 'ddim':
             self.eta = 0
@@ -42,8 +45,10 @@ class PurificationForward(torch.nn.Module):
 
     def get_noised_x(self, x, t):
         e = torch.randn_like(x)
-        if type(t) == int:
-            t = (torch.ones(x.shape[0]) * t).to(x.device).long()
+        if isinstance(t, (int, float)):
+            t = torch.full((x.shape[0],), int(t), device=x.device, dtype=torch.long)
+        else:
+            t = t.to(x.device).long()
         a = (1 - self.betas).cumprod(dim=0).index_select(0, t).view(-1, 1, 1, 1)
         x = x * a.sqrt() + e * (1.0 - a).sqrt()
         return x
@@ -79,12 +84,16 @@ class PurificationForward(torch.nn.Module):
         x_diff = clf2diff(x)
         for i in range(len(self.max_timestep)):
             noised_x = self.get_noised_x(x_diff, self.max_timestep[i])
-            x_diff = self.denoising_process(noised_x, self.attack_steps[i])
+            x_diff = self.denoising_process(x_diff, noised_x, self.attack_steps[i])
 
+        if self.is_imagenet:
+            x_diff = F.interpolate(x_diff, size=(224, 224), mode='bilinear', align_corners=False)
         x_clf = diff2clf(x_diff)
         return x_clf
 
     def classify(self, x):
+        if self.is_imagenet:
+            x = normalize(x)
         logits = self.clf(x)
         return logits
 
@@ -132,13 +141,13 @@ class PurificationForward(torch.nn.Module):
             frequency_map = np.sqrt(U ** 2 + V ** 2)
             low_frequency = (frequency_map <= self.amplitude_cut_range)
             low_frequency = torch.from_numpy(low_frequency).to(self.device)
-            amplitude_channels_0_t[i] = torch.where(low_frequency, amplitude_channels[i], amplitude_channels_0_t[i])
-            filtered_amplitude_channels.append(amplitude_channels_0_t[i])
+            out = torch.where(low_frequency, amplitude_channels[i], amplitude_channels_0_t[i])
+            filtered_amplitude_channels.append(out)
         return filtered_amplitude_channels
 
 
     def phase_low_pass_exchange(self,phase_channels, phase_channels_0_t):
-        filtered_amplitude_channels = []
+        filtered_phase_channels = []
         for i in range(3):
             rows, cols = phase_channels[i].shape
             u = np.arange(-cols // 2, cols // 2)
@@ -147,29 +156,16 @@ class PurificationForward(torch.nn.Module):
             frequency_map = np.sqrt(U ** 2 + V ** 2)
             low_frequency = (frequency_map <= self.phase_cut_range)
             low_frequency = torch.from_numpy(low_frequency).to(self.device)
-            phase_channels_0_t[i] = torch.where(low_frequency, phase_channels[i], phase_channels_0_t[i])
-            phase_channels_0_t[i][low_frequency] = torch.clip(phase_channels_0_t[i][low_frequency],phase_channels[i][low_frequency]-self.delta,phase_channels[i][low_frequency]+self.delta)
-            filtered_amplitude_channels.append(phase_channels_0_t[i])
-        return filtered_amplitude_channels
-    
+            if self.psp_mode == 'replace':
+                out = torch.where(low_frequency, phase_channels[i], phase_channels_0_t[i])
+            else:
+                diff = phase_channels_0_t[i] - phase_channels[i]
+                wrapped_diff = torch.atan2(torch.sin(diff), torch.cos(diff))
+                projected = phase_channels[i] + torch.clamp(wrapped_diff, -self.delta, self.delta)
+                out = torch.where(low_frequency, projected, phase_channels_0_t[i])
+            filtered_phase_channels.append(out)
+        return filtered_phase_channels
 
-    
-    def phase_exchange(self,phase_channels,phase_channels_0_t):
-        exchanged_phase_channels = []
-        for i in range(3):
-            rows, cols = phase_channels[i].shape
-            exchange_matrix = self.generate_frequency_exchange_matrix(rows, cols)
-            phase_channels_0_t[i][exchange_matrix] = phase_channels[i][exchange_matrix]
-            exchanged_phase_channels.append(phase_channels_0_t[i])
-        return exchanged_phase_channels
-    
-    def phase_clip(self,phase_channels,phase_channels_0_t,delta=0.6):
-        phase_channels_clip=[]
-        for i in range(3):
-            phase_channels_clip.append(np.clip(phase_channels_0_t[i],phase_channels[i]-delta,phase_channels[i]+delta))
-        return phase_channels_clip
-
-    
     def reconstruct_image(self,filtered_amplitude_channels, phase_channels):
         reconstructed_image = []
         for channel in range(3):
@@ -178,7 +174,7 @@ class PurificationForward(torch.nn.Module):
             fshift_filtered = amplitude * torch.exp(1j * phase)
             f_ishift = torch.fft.ifftshift(fshift_filtered)
             img_reconstructed = torch.fft.ifft2(f_ishift)
-            img_reconstructed = torch.abs(img_reconstructed)
+            img_reconstructed = img_reconstructed.real
             img_reconstructed = torch.clip(img_reconstructed,0,255)
             reconstructed_image.append(img_reconstructed/255)
         return torch.stack(reconstructed_image,dim=2)
@@ -190,14 +186,15 @@ class PurificationForward(torch.nn.Module):
         t = (torch.ones(x.size(0)) * self.forward_noise_steps).to(x.device)
         at = self.compute_alpha(t.long())
         et = self.diffusion(x_t, t)
+        if self.is_imagenet:
+            et, _ = torch.split(et, 3, dim=1)
         x =  (x_t - et * (1 - at).sqrt()) / at.sqrt()
         # save_image(diff2clf(x), 'new_x_0_t.png')
         x = torch.clip((diff2clf(x)* 255),0,255)
         x_0_t = torch.clip((diff2clf(x_0_t)* 255),0,255)
 
-        batch,channel,height,width = x.shape
-        new_x_0_t = torch.zeros(size=(batch,height,width,channel))
-        for batch_idx in range(batch):
+        reconstructed_batch = []
+        for batch_idx in range(x.shape[0]):
 
             amplitude_channels, phase_channels = self.compute_fft(x[batch_idx])
 
@@ -208,8 +205,8 @@ class PurificationForward(torch.nn.Module):
             phase_channels_0_t_exchange = self.phase_low_pass_exchange(phase_channels,phase_channels_0_t)
             reconstructed_image = self.reconstruct_image(amplitude_channels_0_t_exchange,phase_channels_0_t_exchange)
 
-            new_x_0_t[batch_idx] = reconstructed_image
-        new_x_0_t = new_x_0_t.float().permute(0,3,1,2).to(self.device)
+            reconstructed_batch.append(reconstructed_image)
+        new_x_0_t = torch.stack(reconstructed_batch, dim=0).float().permute(0, 3, 1, 2).to(x.device)
         new_x_0_t = clf2diff(new_x_0_t)
         return new_x_0_t
 
@@ -223,10 +220,10 @@ class PurificationForward(torch.nn.Module):
             noised_x = self.get_noised_x(x_diff, self.max_timestep[i])
             x_diff = self.denoising_process(x_diff,noised_x, self.attack_steps[i])
 
-        # classifier part
+        x_vis = diff2clf(x_diff)
         if self.is_imagenet:
-            x_clf = normalize(diff2clf(F.interpolate(x_diff, size=(
-                224, 224), mode='bilinear', align_corners=False)))
-        x_clf = diff2clf(x_diff)
+            x_clf = normalize(F.interpolate(x_vis, size=(224, 224), mode='bilinear', align_corners=False))
+        else:
+            x_clf = x_vis
         logits = self.clf(x_clf)
-        return x_clf,logits
+        return x_vis, logits

@@ -13,7 +13,6 @@ from attacks.pgd_eot_l2 import PGDL2
 from attacks.pgd_eot_bpda import BPDA
 from attacks.aa_eot_l2 import AutoAttackL2
 from attacks.aa_eot_linf import AutoAttackLinf
-from attacks.pgd_eot_bpda import BPDA
 from load_data import load_dataset_by_name
 from load_model import load_models
 from purification import PurificationForward
@@ -22,28 +21,26 @@ from path import *
 from PIL import Image
 import shutil
 
-def save_img(idx,img,pred,y,name):
-    
+def save_img(idx, img, pred, y, name, rank=None):
+    prefix = f'rank{rank}_' if rank is not None else ''
     begin = idx * args.batch_size
     for i in range(img.shape[0]):
         if pred.reshape(-1)[i] == y[i]:
             path = './pure_images/{}/correct'.format(name)
         else:
             path = './pure_images/{}/false'.format(name)
-        if not os.path.exists(path):
-            os.makedirs(path)
-        save_path = os.path.join(path,'{}.png'.format(begin+i))
+        os.makedirs(path, exist_ok=True)
+        save_path = os.path.join(path, f'{prefix}{begin+i}.png')
         Image.fromarray((img[i].permute(1,2,0).detach().cpu().numpy()*255).astype(np.uint8)).save(save_path)
     
 
-def save(idx,img,name):
-    
+def save(idx, img, name, rank=None):
+    prefix = f'rank{rank}_' if rank is not None else ''
     begin = idx * args.batch_size
     path = './{}'.format(name)
-    if not os.path.exists(path):
-        os.makedirs(path)
+    os.makedirs(path, exist_ok=True)
     for i in range(img.shape[0]):
-        save_path = os.path.join(path,'{}.png'.format(begin+i))
+        save_path = os.path.join(path, f'{prefix}{begin+i}.png')
         Image.fromarray((img[i].permute(1,2,0).detach().cpu().numpy()*255).astype(np.uint8)).save(save_path)
 
 def get_diffusion_params(max_timesteps, num_denoising_steps):
@@ -69,6 +66,35 @@ def predict(x, args, defense_forward, num_classes):
             ensemble[idx, pred[idx]] += 1
     pred = ensemble.max(1, keepdim=True)[1]
     return pure_images,pred
+
+
+def build_attack(args, attack_forward):
+    if args.dataset == 'cifar10':
+        linf_eps, l2_eps = 8./255., 0.5
+    elif args.dataset == 'imagenet':
+        linf_eps, l2_eps = 4./255., 3.0
+    elif args.dataset == 'svhn':
+        linf_eps, l2_eps = 8./255., None
+    else:
+        raise ValueError(f'Unknown dataset: {args.dataset}')
+
+    if args.attack_method == 'pgd':
+        attack_cls, eps = PGD, linf_eps
+    elif args.attack_method == 'pgd_l2' and l2_eps is not None:
+        attack_cls, eps = PGDL2, l2_eps
+    elif args.attack_method == 'bpda':
+        attack_cls, eps = BPDA, linf_eps
+    elif args.attack_method == 'aa':
+        attack_cls, eps = AutoAttackLinf, linf_eps
+    elif args.attack_method == 'aa_l2' and l2_eps is not None:
+        attack_cls, eps = AutoAttackL2, l2_eps
+    else:
+        raise ValueError(f'Unsupported attack {args.attack_method} for {args.dataset}')
+
+    if args.eps is not None:
+        eps = args.eps
+    print(f'[Attack] {args.dataset} | {args.attack_method} | attack_steps: {args.n_iter} | eps: {eps} | eot: {args.eot}')
+    return attack_cls(attack_forward, attack_steps=args.n_iter, eps=eps, step_size=0.007, eot=args.eot)
 
 
 def test(rank, world_size, args):
@@ -113,74 +139,25 @@ def test(rank, world_size, args):
     correct_adv = torch.tensor([0]).to(device)
     total = torch.tensor([0]).to(device)
 
+    clf, diffusion = load_models(args, model_src, device)
+    clf.eval()
+    diffusion.eval()
+
+    attack_forward = PurificationForward(
+        clf=clf, diffusion=diffusion, is_imagenet=is_imagenet, device=device,
+        max_timestep=att_max_timesteps, attack_steps=att_diffusion_steps,
+        sampling_method=args.att_sampling_method, forward_noise_steps=args.forward_noise_steps,
+        amplitude_cut_range=args.amplitude_cut_range, phase_cut_range=args.phase_cut_range,
+        delta=args.delta, psp_mode=args.psp_mode)
+    defense_forward = PurificationForward(
+        clf=clf, diffusion=diffusion, is_imagenet=is_imagenet, device=device,
+        max_timestep=def_max_timesteps, attack_steps=def_diffusion_steps,
+        sampling_method=args.def_sampling_method, forward_noise_steps=args.forward_noise_steps,
+        amplitude_cut_range=args.amplitude_cut_range, phase_cut_range=args.phase_cut_range,
+        delta=args.delta, psp_mode=args.psp_mode)
+    attack = build_attack(args, attack_forward)
+
     for idx, (x, y) in enumerate(testLoader):
-        
-        # Load models
-        clf, diffusion = load_models(args, model_src, device)
-
-        # Set diffusion process for attack and defense
-        attack_forward = PurificationForward(clf=clf, diffusion=diffusion, is_imagenet=is_imagenet,max_timestep=att_max_timesteps,attack_steps=att_diffusion_steps,forward_noise_steps = args.forward_noise_steps,
-                                            amplitude_cut_range=args.amplitude_cut_range,phase_cut_range=args.phase_cut_range,delta=args.delta,device=device,sampling_method=args.att_sampling_method)
-        defense_forward = PurificationForward(clf=clf, diffusion=diffusion, is_imagenet=is_imagenet,max_timestep=def_max_timesteps,attack_steps=def_diffusion_steps,forward_noise_steps = args.forward_noise_steps,
-                                            amplitude_cut_range=args.amplitude_cut_range,phase_cut_range=args.phase_cut_range,delta=args.delta,device=device,sampling_method=args.def_sampling_method)
-
-        # Set adversarial attack
-        if args.dataset == 'cifar10':
-            print('[Dataset] CIFAR-10')
-            if args.attack_method == 'pgd':  # PGD Linf
-                eps = 8./255.
-                attack = PGD(attack_forward, attack_steps=args.n_iter,
-                            eps=eps, step_size=0.007, eot=args.eot)
-                print('[Attack] PGD Linf | attack_steps: {} | eps: {:.3f} | eot: {}'.format(
-                    args.n_iter, eps, args.eot))
-            elif args.attack_method == 'pgd_l2':  # PGD L2
-                eps = 0.5
-                attack = PGDL2(attack_forward, attack_steps=args.n_iter,
-                            eps=eps, step_size=0.007, eot=args.eot)
-                print('[Attack] PGD L2 | attack_steps: {} | eps: {} | eot: {}'.format(
-                    args.n_iter, eps, args.eot))
-            elif args.attack_method == 'bpda':  # BPDA
-                eps = 8./255.
-                attack = BPDA(attack_forward, attack_steps=args.n_iter,
-                            eps=eps, step_size=0.007, eot=args.eot)
-                print('[Attack] BPDA Linf | attack_steps: {} | eps: {:.3f} | eot: {}'.format(
-                    args.n_iter, eps, args.eot))
-            if args.attack_method == 'aa':
-                eps = 8./255.
-                attack = AutoAttackLinf(attack_forward, attack_steps=args.n_iter,
-                            eps=eps, step_size=0.007, eot=args.eot)
-                print('[Attack] CIFAR10 | AutoAttack Linf | attack_steps: {} | eps: {} | eot: {}'.format(
-                    args.n_iter, eps, args.eot))
-            if args.attack_method == 'aa_l2':
-                eps = 8./255.
-                attack = AutoAttackL2(attack_forward, attack_steps=args.n_iter,
-                            eps=eps, step_size=0.007, eot=args.eot)
-                print('[Attack] CIFAR10 | AutoAttack L2 | attack_steps: {} | eps: {} | eot: {}'.format(
-                    args.n_iter, eps, args.eot))
-        elif args.dataset == 'imagenet':
-            print('[Dataset] ImageNet')
-            if args.attack_method == 'aa':
-                eps = 4./255.
-                attack = AutoAttackLinf(attack_forward, attack_steps=args.n_iter,
-                            eps=eps, step_size=0.007, eot=args.eot)
-                print('[Attack] ImageNet | AutoAttack Linf | attack_steps: {} | eps: {} | eot: {}'.format(
-                    args.n_iter, eps, args.eot))
-            if args.attack_method == 'aa_l2':
-                eps = 4./255.
-                attack = AutoAttackL2(attack_forward, attack_steps=args.n_iter,
-                            eps=eps, step_size=0.007, eot=args.eot)
-                print('[Attack] ImageNet | AutoAttack L2 | attack_steps: {} | eps: {} | eot: {}'.format(
-                    args.n_iter, eps, args.eot))
-        elif args.dataset == 'svhn':
-            print('[Dataset] SVHN')
-            eps = 8./255.
-            attack = PGD(attack_forward, attack_steps=args.n_iter,
-                        eps=eps, step_size=0.007, eot=args.eot)
-            print('[Attack] PGD Linf | attack_steps: {} | eps: {:.3f} | eot: {}'.format(
-                args.n_iter, eps, args.eot))
-
-        clf.eval()
-        diffusion.eval()
         x = x.to(device)
         y = y.to(device)
 
@@ -189,17 +166,17 @@ def test(rank, world_size, args):
 
         with torch.no_grad():
 
-            save(idx,x,'original')
-            save(idx,x_adv,'adv')
+            save(idx, x, 'original', rank=rank)
+            save(idx, x_adv, 'adv', rank=rank)
             
             pure_adv,pred_adv = predict(x_adv, args, defense_forward, num_classes)
             correct_adv += pred_adv.eq(y.view_as(pred_adv)).sum().item()
-            save_img(idx,pure_adv,pred_adv,y,'adv')
+            save_img(idx, pure_adv, pred_adv, y, 'adv', rank=rank)
             print('-'*30)
             pure_nat,pred_nat = predict(x, args, defense_forward, num_classes)
             correct_nat += pred_nat.eq(y.view_as(pred_nat)).sum().item()
 
-            save_img(idx,pure_nat,pred_nat,y,'nat')
+            save_img(idx, pure_nat, pred_nat, y, 'nat', rank=rank)
 
         total += x.shape[0]
 
@@ -223,7 +200,7 @@ def test(rank, world_size, args):
 
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=globals()['__doc__'])
     parser.add_argument('--seed', type=int, default=1, help='Random seed')
     parser.add_argument("--use_cuda", default='True',
@@ -235,11 +212,14 @@ def parse_args():
     parser.add_argument('--exp', type=str, default='test', help='Experiment name')
     parser.add_argument("--dataset", type=str, default='cifar10',
                         choices=['cifar10', 'imagenet', 'svhn'])
+    parser.add_argument('--classifier', type=str, default='wrn-28-10', choices=['wrn-28-10', 'wrn-70-16'])
+    parser.add_argument('--wrn70_ckpt', type=str, default='./models/cifar10/Linf/weights-best.pt')
     parser.add_argument('--batch_size', type=int, default=64)
     parser.add_argument('--amplitude_cut_range', type=int, default=10)
     parser.add_argument('--phase_cut_range', type=int, default=10)
     parser.add_argument('--delta', type=float, default=0.3)
-    parser.add_argument('--forward_noise_steps',type=float,default=50)
+    parser.add_argument('--psp_mode', type=str, default='project', choices=['project', 'replace'])
+    parser.add_argument('--forward_noise_steps', type=int, default=50)
     # Purification hyperparameters in defense
     parser.add_argument("--def_max_timesteps", type=str, default='1000',
                         help='The number of forward steps for each purification step in defense')
@@ -258,6 +238,7 @@ def parse_args():
     # Attack
     parser.add_argument("--attack_method", type=str, default='pgd',
                         choices=['pgd', 'pgd_l2', 'bpda','aa','aa_l2'])
+    parser.add_argument('--eps', type=float, default=None)
     parser.add_argument('--n_iter', type=int, default=200,
                         help='The nubmer of iterations for the attack generation')
     parser.add_argument('--eot', type=int, default=20,
@@ -265,7 +246,7 @@ def parse_args():
     parser.add_argument('--num_ensemble_runs', type=int, default=10,
                         help='The number of ensemble runs for purification in defense')
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Set seed
     torch.manual_seed(args.seed)

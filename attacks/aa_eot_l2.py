@@ -25,8 +25,13 @@ class AutoAttackL2:
         else:
             raise NotImplementedError(f'Unknown attack version: {self.attack_version}!')
         
-        adversary_sde = AutoAttack(self.get_logit, norm='l2', eps=self.eps,
+        adversary_sde = AutoAttack(self.get_logit, norm='L2', eps=self.eps,
                                version=self.attack_version, attacks_to_run=attack_list,device=x.device)
+        adversary_sde.apgd.eot_iter = self.eot
+        adversary_sde.apgd.n_iter = self.attack_steps
+        if hasattr(adversary_sde, 'apgd_targeted'):
+            adversary_sde.apgd_targeted.eot_iter = self.eot
+            adversary_sde.apgd_targeted.n_iter = self.attack_steps
         x_adv_sde = adversary_sde.run_standard_evaluation(x, y, bs=x.shape[0])
     
         return x_adv_sde
